@@ -21,6 +21,7 @@
 #include <unistd.h>
 #endif
 #include <set>
+#include <thread>
 
 using namespace std;
 using json = nlohmann::json;
@@ -143,22 +144,21 @@ void FFMpegWrapper::addToIncrontab(int64_t ingestionJobKey, int64_t encodingJobK
 		}
 
 		string incrontabConfigurationPathName = std::format("{}/{}", _incrontabConfigurationDirectory, _incrontabConfigurationFileName);
+		string incrontabExecuteCommand = std::format("{} {}", _incrontabBinary, incrontabConfigurationPathName);
 
 		bool directoryAlreadyMonitored = false;
 		{
-			ifstream ifConfigurationFile(incrontabConfigurationPathName);
-			if (ifConfigurationFile)
+			if (ifstream ifConfigurationFile(incrontabConfigurationPathName); ifConfigurationFile)
 			{
 				string configuration;
 				while (getline(ifConfigurationFile, configuration))
 				{
-					string trimmedConfiguration = StringUtils::trim(configuration);
 
 					// lo spazio evita che, ad es., .../MMSLive/6/51 venga considerata uguale a .../MMSLive/6/5142
-					if (trimmedConfiguration.starts_with(directoryToBeMonitored + " "))
+					if (string trimmedConfiguration = StringUtils::trim(configuration);
+						trimmedConfiguration.starts_with(std::format("{} ", directoryToBeMonitored)))
 					{
 						directoryAlreadyMonitored = true;
-
 						break;
 					}
 				}
@@ -180,6 +180,11 @@ void FFMpegWrapper::addToIncrontab(int64_t ingestionJobKey, int64_t encodingJobK
 				", incrontabConfigurationPathName: {}",
 				ingestionJobKey, encodingJobKey, incrontabConfigurationPathName
 			);
+
+			// La riga c'è nel file ma il watch potrebbe non essere attivo (tabella sovrascritta/rimossa da altri,
+			// es. 'incrontab -r', o reload precedente non andato a buon fine): lo verifichiamo con il probe.
+			// Il probe non fa ricaricare la tabella a incrond: incrontab viene rieseguito solo se il probe fallisce.
+			incrontabEnsureMonitoring(ingestionJobKey, encodingJobKey, directoryToBeMonitored, incrontabExecuteCommand, false);
 
 			return;
 		}
@@ -225,8 +230,6 @@ void FFMpegWrapper::addToIncrontab(int64_t ingestionJobKey, int64_t encodingJobK
 		}
 
 		{
-			string incrontabExecuteCommand = std::format("{} {}", _incrontabBinary, incrontabConfigurationPathName);
-
 			LOG_INFO(
 				"addToIncrontab: Executing incontab command"
 				", ingestionJobKey: {}"
@@ -251,6 +254,11 @@ void FFMpegWrapper::addToIncrontab(int64_t ingestionJobKey, int64_t encodingJobK
 				throw runtime_error(errorMessage);
 			}
 		}
+
+		// Il codice di ritorno 0 di incrontab indica solo che la tabella è stata scritta in /var/spool/incron/<user>,
+		// non che incrond l'abbia ricaricata e abbia creato il watch inotify. A volte il watch dell'ultima directory
+		// aggiunta non viene creato (si risolve ricaricando la tabella): lo verifichiamo con il probe.
+		incrontabEnsureMonitoring(ingestionJobKey, encodingJobKey, directoryToBeMonitored, incrontabExecuteCommand, true);
 	}
 	catch (...)
 	{
@@ -261,6 +269,189 @@ void FFMpegWrapper::addToIncrontab(int64_t ingestionJobKey, int64_t encodingJobK
 			ingestionJobKey, encodingJobKey
 		);
 		LOG_ERROR(errorMessage);
+	}
+#endif
+}
+
+/*
+ * Verifica end-to-end che incrond notifichi gli eventi della directory.
+ * Dal processo encoder (utente mms) non è possibile verificare i watch inotify di incrond (gira come root,
+ * /proc/<pid>/fdinfo non è leggibile), per cui generiamo un evento reale:
+ *	- creiamo <dir>/.incrontab_tmp_<encodingJobKey> e lo rinominiamo in <dir>/.incrontab_probe_<encodingJobKey> (IN_MOVED_TO)
+ *	- incrontab.sh riconosce il nome, cancella il file e termina senza rsync
+ *	- se il file sparisce entro il timeout la directory è monitorata
+ * La cancellazione genera IN_DELETE, che non è monitorato, per cui il probe non scatena altri eventi.
+ * In caso di errore interno (es. directory inesistente) ritorna true: non potendo verificare, non forziamo reload di incrond.
+ */
+bool FFMpegWrapper::incrontabProbe(int64_t ingestionJobKey, int64_t encodingJobKey, const string &directoryToBeMonitored)
+{
+#ifdef _WIN32
+	return true;
+#else
+	constexpr auto probeTimeout = chrono::seconds(5);
+	constexpr auto probePollPeriod = chrono::milliseconds(100);
+
+	string tmpPathName = std::format("{}/.incrontab_tmp_{}", directoryToBeMonitored, encodingJobKey);
+	string probePathName = std::format("{}/.incrontab_probe_{}", directoryToBeMonitored, encodingJobKey);
+
+	try
+	{
+		if (!fs::is_directory(directoryToBeMonitored))
+		{
+			LOG_WARN(
+				"incrontabEnsureMonitoring: directory does not exist, probe not done"
+				", ingestionJobKey: {}"
+				", encodingJobKey: {}"
+				", directoryToBeMonitored: {}",
+				ingestionJobKey, encodingJobKey, directoryToBeMonitored
+			);
+
+			return true;
+		}
+
+		{
+			if (ofstream ofTmpFile(tmpPathName, ofstream::trunc); !ofTmpFile)
+			{
+				LOG_ERROR(
+					"incrontabEnsureMonitoring: create probe file failed, probe not done"
+					", ingestionJobKey: {}"
+					", encodingJobKey: {}"
+					", tmpPathName: {}",
+					ingestionJobKey, encodingJobKey, tmpPathName
+				);
+
+				return true;
+			}
+		}
+
+		const auto start = chrono::steady_clock::now();
+		fs::rename(tmpPathName, probePathName); // IN_MOVED_TO
+
+		while (chrono::steady_clock::now() - start < probeTimeout)
+		{
+			if (!fs::exists(probePathName))
+			{
+				LOG_INFO(
+					"incrontabEnsureMonitoring: directory is monitored"
+					", ingestionJobKey: {}"
+					", encodingJobKey: {}"
+					", directoryToBeMonitored: {}"
+					", elapsed (millisecs): {}",
+					ingestionJobKey, encodingJobKey, directoryToBeMonitored,
+					chrono::duration_cast<chrono::milliseconds>(chrono::steady_clock::now() - start).count()
+				);
+
+				return true;
+			}
+
+			this_thread::sleep_for(probePollPeriod);
+		}
+
+		error_code ec;
+		fs::remove(probePathName, ec);
+
+		LOG_WARN(
+			"incrontabEnsureMonitoring: directory is NOT monitored (probe file not removed by incrontab script)"
+			", ingestionJobKey: {}"
+			", encodingJobKey: {}"
+			", directoryToBeMonitored: {}"
+			", probeTimeout (secs): {}",
+			ingestionJobKey, encodingJobKey, directoryToBeMonitored, chrono::duration_cast<chrono::seconds>(probeTimeout).count()
+		);
+
+		return false;
+	}
+	catch (exception &e)
+	{
+		error_code ec;
+		fs::remove(tmpPathName, ec);
+		fs::remove(probePathName, ec);
+
+		LOG_ERROR(
+			"incrontabEnsureMonitoring (incrontabProbe) failed, probe not done"
+			", ingestionJobKey: {}"
+			", encodingJobKey: {}"
+			", directoryToBeMonitored: {}"
+			", e.what(): {}",
+			ingestionJobKey, encodingJobKey, directoryToBeMonitored, e.what()
+		);
+
+		return true;
+	}
+#endif
+}
+
+// Va chiamata con IncrontabFileLock acquisito: serializza i reload di incrond (vedi commento su IncrontabFileLock)
+void FFMpegWrapper::incrontabEnsureMonitoring(
+	int64_t ingestionJobKey, int64_t encodingJobKey, const string &directoryToBeMonitored, const string &incrontabExecuteCommand,
+	bool incrontabJustExecuted
+)
+{
+#ifdef _WIN32
+#else
+	// incrond ricarica la tabella in modo asincrono dopo l'esecuzione di incrontab
+	constexpr auto waitAfterIncrontabExecution = chrono::seconds(1);
+	constexpr int maxIncrontabExecutions = 3;
+
+	int incrontabExecutions = 0;
+	bool waitReload = incrontabJustExecuted;
+	while (true)
+	{
+		if (waitReload)
+			this_thread::sleep_for(waitAfterIncrontabExecution);
+
+		if (incrontabProbe(ingestionJobKey, encodingJobKey, directoryToBeMonitored))
+		{
+			if (incrontabExecutions > 0)
+				LOG_INFO(
+					"incrontabEnsureMonitoring: directory is monitored after re-executing incrontab"
+					", ingestionJobKey: {}"
+					", encodingJobKey: {}"
+					", directoryToBeMonitored: {}"
+					", incrontabExecutions: {}",
+					ingestionJobKey, encodingJobKey, directoryToBeMonitored, incrontabExecutions
+				);
+
+			return;
+		}
+
+		if (incrontabExecutions >= maxIncrontabExecutions)
+		{
+			LOG_ERROR(
+				"incrontabEnsureMonitoring: directory is NOT monitored even after re-executing incrontab, check incrond (systemctl status incron)"
+				", ingestionJobKey: {}"
+				", encodingJobKey: {}"
+				", directoryToBeMonitored: {}"
+				", incrontabExecutions: {}",
+				ingestionJobKey, encodingJobKey, directoryToBeMonitored, incrontabExecutions
+			);
+
+			return;
+		}
+
+		incrontabExecutions++;
+		LOG_WARN(
+			"incrontabEnsureMonitoring: directory is not monitored, re-executing incrontab"
+			", ingestionJobKey: {}"
+			", encodingJobKey: {}"
+			", directoryToBeMonitored: {}"
+			", incrontabExecuteCommand: {}"
+			", incrontabExecutions: {}",
+			ingestionJobKey, encodingJobKey, directoryToBeMonitored, incrontabExecuteCommand, incrontabExecutions
+		);
+
+		int executeCommandStatus = ProcessUtility::execute(incrontabExecuteCommand);
+		if (executeCommandStatus != 0)
+			LOG_ERROR(
+				"incrontabEnsureMonitoring: incrontab command failed"
+				", ingestionJobKey: {}"
+				", encodingJobKey: {}"
+				", executeCommandStatus: {}"
+				", incrontabExecuteCommand: {}",
+				ingestionJobKey, encodingJobKey, executeCommandStatus, incrontabExecuteCommand
+			);
+
+		waitReload = true;
 	}
 #endif
 }

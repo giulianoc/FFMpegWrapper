@@ -219,7 +219,7 @@ class FFMpegWrapper
 
 	time_t getOutputFFMpegFileLastModificationTime();
 	uintmax_t getOutputFFMpegFileSize();
-	std::string getOutputFfmpegPathFileName() const;
+	[[nodiscard]] std::string getOutputFfmpegPathFileName() const;
 
 	std::tuple<int64_t, long, nlohmann::json> getMediaInfo(
 		int64_t ingestionJobKey, bool isMMSAssetPathName, int timeoutInSeconds, std::string mediaSource,
@@ -227,7 +227,7 @@ class FFMpegWrapper
 		std::vector<std::tuple<int, int64_t, std::string, long, int, long, std::string>> &audioTracks
 	);
 
-	std::string getNearestKeyFrameTime(
+	[[nodiscard]] std::string getNearestKeyFrameTime(
 		int64_t ingestionJobKey, std::string mediaSource,
 		std::string readIntervals, // intervallo dove cercare il key frame piu vicino
 		double keyFrameTime
@@ -438,58 +438,57 @@ class FFMpegWrapper
 
 		if (lowerCase == "encodecontent")
 			return APIName::EncodeContent;
-		else if (lowerCase == "overlayimageonvideo")
+		if (lowerCase == "overlayimageonvideo")
 			return APIName::OverlayImageOnVideo;
-		else if (lowerCase == "overlaytextonvideo")
+		if (lowerCase == "overlaytextonvideo")
 			return APIName::OverlayTextOnVideo;
-		else if (lowerCase == "videospeed")
+		if (lowerCase == "videospeed")
 			return APIName::VideoSpeed;
-		else if (lowerCase == "pictureinpicture")
+		if (lowerCase == "pictureinpicture")
 			return APIName::PictureInPicture;
-		else if (lowerCase == "introoutrooverlay")
+		if (lowerCase == "introoutrooverlay")
 			return APIName::IntroOutroOverlay;
-		else if (lowerCase == "getmediainfo")
+		if (lowerCase == "getmediainfo")
 			return APIName::GetMediaInfo;
-		else if (lowerCase == "probechannel")
+		if (lowerCase == "probechannel")
 			return APIName::ProbeChannel;
-		else if (lowerCase == "muxallfiles")
+		if (lowerCase == "muxallfiles")
 			return APIName::MuxAllFiles;
-		else if (lowerCase == "generateframetoingest")
+		if (lowerCase == "generateframetoingest")
 			return APIName::GenerateFrameToIngest;
-		else if (lowerCase == "generateframestoingest")
+		if (lowerCase == "generateframestoingest")
 			return APIName::GenerateFramesToIngest;
-		else if (lowerCase == "concat")
+		if (lowerCase == "concat")
 			return APIName::Concat;
-		else if (lowerCase == "cutwithoutencoding")
+		if (lowerCase == "cutwithoutencoding")
 			return APIName::CutWithoutEncoding;
-		else if (lowerCase == "cutframeaccuratewithencoding")
+		if (lowerCase == "cutframeaccuratewithencoding")
 			return APIName::CutFrameAccurateWithEncoding;
-		else if (lowerCase == "slideshow")
+		if (lowerCase == "slideshow")
 			return APIName::SlideShow;
-		else if (lowerCase == "extracttrackmediatoingest")
+		if (lowerCase == "extracttrackmediatoingest")
 			return APIName::ExtractTrackMediaToIngest;
-		else if (lowerCase == "liverecorder")
+		if (lowerCase == "liverecorder")
 			return APIName::LiveRecorder;
-		else if (lowerCase == "liveproxy")
+		if (lowerCase == "liveproxy")
 			return APIName::LiveProxy;
-		else if (lowerCase == "livegrid")
+		if (lowerCase == "livegrid")
 			return APIName::LiveGrid;
-		else if (lowerCase == "changefileformat")
+		if (lowerCase == "changefileformat")
 			return APIName::ChangeFileFormat;
-		else if (lowerCase == "streamingtofile")
+		if (lowerCase == "streamingtofile")
 			return APIName::StreamingToFile;
-		else if (lowerCase == "silentaudio")
+		if (lowerCase == "silentaudio")
 			return APIName::SilentAudio;
-		else if (lowerCase == "introoverlay")
+		if (lowerCase == "introoverlay")
 			return APIName::IntroOverlay;
-		else if (lowerCase == "outrooverlay")
+		if (lowerCase == "outrooverlay")
 			return APIName::OutroOverlay;
-		else if (lowerCase == "nearestkeyframetime")
+		if (lowerCase == "nearestkeyframetime")
 			return APIName::NearestKeyFrameTime;
-		else if (lowerCase == "splitvideoinchunks")
+		if (lowerCase == "splitvideoinchunks")
 			return APIName::SplitVideoInChunks;
-		else
-			throw std::runtime_error(std::string("Wrong APIName") + ", current apiName: " + apiName);
+		throw std::runtime_error(std::string("Wrong APIName") + ", current apiName: " + apiName);
 	}
 
 	std::string _ffmpegPath;
@@ -564,6 +563,14 @@ class FFMpegWrapper
 	);
 
 	void removeFromIncrontabAndSanityCheck(int64_t ingestionJobKey, int64_t encodingJobKey, const std::string &directoryToBeMonitored);
+
+	// true se incrond notifica gli eventi di directoryToBeMonitored (probe: rename di un file, incrontab.sh lo cancella)
+	bool incrontabProbe(int64_t ingestionJobKey, int64_t encodingJobKey, const std::string &directoryToBeMonitored);
+	// verifica con incrontabProbe che la directory sia monitorata, altrimenti riesegue incrontab (che fa ricaricare la tabella a incrond)
+	void incrontabEnsureMonitoring(
+		int64_t ingestionJobKey, int64_t encodingJobKey, const std::string &directoryToBeMonitored, const std::string &incrontabExecuteCommand,
+		bool incrontabJustExecuted
+	);
 
 	// int progressDownloadCallback(
 	// 	int64_t ingestionJobKey, std::chrono::system_clock::time_point &lastTimeProgressUpdate, double &lastPercentageUpdated, double dltotal,
