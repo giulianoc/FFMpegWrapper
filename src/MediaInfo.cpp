@@ -155,8 +155,11 @@ tuple<int64_t, long, json> FFMpegWrapper::getMediaInfo(
 	// + "-v quiet -print_format compact=print_section=0:nokey=1:escape=csv -show_entries format=duration "
 	// 2026-12-22: -v error (e non -v quiet) e stderr su un file separato, cosi' in caso di errore
 	//	possiamo loggare il motivo del fallimento senza sporcare il json
+	// 2026-12-22: -v warning (e non -v error) perche' alcuni errori (es. HLS: "Empty playlist",
+	//	"Empty segment", "Failed to open segment") vengono loggati da ffmpeg come warning
+	//	e con -v error nello stderr rimaneva solo "End of file"
 	string ffprobeExecuteCommand = std::format(
-		"{}/ffprobe {} -v error -print_format json -show_streams -show_format \"{}\" > {} 2> {}",
+		"{}/ffprobe {} -v warning -print_format json -show_streams -show_format \"{}\" > {} 2> {}",
 		_ffmpegPath, timeoutParameter, mediaSource, detailsPathFileName, stderrPathFileName);
 
 #ifdef __APPLE__
@@ -903,7 +906,7 @@ string FFMpegWrapper::getNearestKeyFrameTime(
 		"-show_entries format=duration": Get entries of a field named duration inside a section named format
 		-sexagesimal:
 	*/
-	string ffprobeExecuteCommand = _ffmpegPath + "/ffprobe " + "-v error -select_streams v:0 -show_entries packet=pts_time,flags " +
+	string ffprobeExecuteCommand = _ffmpegPath + "/ffprobe " + "-v warning -select_streams v:0 -show_entries packet=pts_time,flags " +
 								   "-print_format json -read_intervals \"" + readIntervals + "\" \"" + mediaSource + "\" " + "> " +
 								   detailsPathFileName + " 2> " + stderrPathFileName;
 
