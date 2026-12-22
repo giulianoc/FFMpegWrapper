@@ -17,6 +17,39 @@
 using namespace std;
 using json = nlohmann::json;
 
+namespace
+{
+// legge l'ultima parte (al massimo maxChars) dello stderr di ffprobe e rimuove il file
+string readAndRemoveFfprobeStderr(const string &stderrPathFileName, int64_t ingestionJobKey, const streamoff maxChars = 2048)
+{
+	string ffprobeStderr;
+	try
+	{
+		if (ifstream stderrFile(stderrPathFileName, ios::binary | ios::ate); stderrFile)
+		{
+			const streamoff stderrSize = stderrFile.tellg();
+			const streamoff toRead = min<streamoff>(stderrSize, maxChars);
+			stderrFile.seekg(stderrSize - toRead);
+			ffprobeStderr.resize(toRead);
+			stderrFile.read(ffprobeStderr.data(), toRead);
+		}
+		fs::remove(stderrPathFileName);
+	}
+	catch (exception &e)
+	{
+		LOG_WARN(
+			"reading/removing ffprobe stderr failed"
+			", ingestionJobKey: {}"
+			", stderrPathFileName: {}"
+			", e.what(): {}",
+			ingestionJobKey, stderrPathFileName, e.what()
+		);
+	}
+
+	return ffprobeStderr;
+}
+} // namespace
+
 tuple<int64_t, long, json> FFMpegWrapper::getMediaInfo(
 	int64_t ingestionJobKey,
 	bool isMMSAssetPathName, // false means it is a URL
@@ -73,24 +106,10 @@ tuple<int64_t, long, json> FFMpegWrapper::getMediaInfo(
 
 			throw runtime_error(errorMessage);
 		}
-
-		/*
-		size_t fileNameIndex = mediaSource.find_last_of("/");
-		if (fileNameIndex == string::npos)
-		{
-			string errorMessage = __FILEREF__ + "ffmpeg: No fileName find in the asset path name"
-				+ ", ingestionJobKey: " + to_string(ingestionJobKey)
-				+ ", mediaSource: " + mediaSource;
-			LOG_ERROR(errorMessage);
-
-			throw runtime_error(errorMessage);
-		}
-
-		string sourceFileName = mediaSource.substr(fileNameIndex + 1);
-		*/
 	}
 
-	string detailsPathFileName = _ffmpegTempDir + "/" + to_string(ingestionJobKey) + ".json";
+	string detailsPathFileName = std::format("{}/{}.json", _ffmpegTempDir, ingestionJobKey);
+	string stderrPathFileName = std::format("{}/{}.ffprobe.stderr", _ffmpegTempDir, ingestionJobKey);
 
 	string timeoutParameter;
 	if (!isMMSAssetPathName)
@@ -105,22 +124,22 @@ tuple<int64_t, long, json> FFMpegWrapper::getMediaInfo(
 
 		// 2023-01-23: udp è stato verificato con udp://@239.255.1.1:8013 (tv dig terr)
 		if (mediaSourceLowerCase.find("udp://") != string::npos)
-			timeoutParameter = "-timeout " + to_string(timeoutInSeconds * 1000000) + " "; // micro secs
+			timeoutParameter = std::format("-timeout {} ", timeoutInSeconds * 1000000); // micro secs
 		else if (mediaSourceLowerCase.find("rtmp://") != string::npos)
-			timeoutParameter = "-timeout " + to_string(timeoutInSeconds) + " "; // secs
+			timeoutParameter = std::format("-timeout {} ", timeoutInSeconds); // secs
 		else if (mediaSourceLowerCase.find("rtmps://") != string::npos)
-			timeoutParameter = "-timeout " + to_string(timeoutInSeconds) + " "; // secs
+			timeoutParameter = std::format("-timeout {} ", timeoutInSeconds); // secs
 		else if (mediaSourceLowerCase.find("rtp://") != string::npos)
-			timeoutParameter = "-timeout " + to_string(timeoutInSeconds * 1000000) + " "; // micro secs
+			timeoutParameter = std::format("-timeout {} ", timeoutInSeconds * 1000000); // micro secs
 		else if (mediaSourceLowerCase.find("srt://") != string::npos)
-			timeoutParameter = "-timeout " + to_string(timeoutInSeconds * 1000000) + " "; // micro secs
+			timeoutParameter = std::format("-timeout {} ", timeoutInSeconds * 1000000); // micro secs
 		else if (mediaSourceLowerCase.find("http://") != string::npos)
-			timeoutParameter = "-timeout " + to_string(timeoutInSeconds * 1000000) + " "; // micro secs
+			timeoutParameter = std::format("-timeout {} ", timeoutInSeconds * 1000000); // micro secs
 		// 2023-01-23: https è stato verificato con https://radioitaliatv.akamaized.net/hls/live/2093117/RadioitaliaTV/master.m3u8
 		else if (mediaSourceLowerCase.find("https://") != string::npos)
-			timeoutParameter = "-timeout " + to_string(timeoutInSeconds * 1000000) + " "; // micro secs
+			timeoutParameter = std::format("-timeout {} ", timeoutInSeconds * 1000000); // micro secs
 		else
-			timeoutParameter = "-timeout " + to_string(timeoutInSeconds * 1000000) + " "; // micro secs
+			timeoutParameter = std::format("-timeout {} ", timeoutInSeconds * 1000000); // micro secs
 	}
 
 	/*
@@ -133,11 +152,12 @@ tuple<int64_t, long, json> FFMpegWrapper::getMediaInfo(
 		":escape=csv": escape the value
 		"-show_entries format=duration": Get entries of a field named duration inside a section named format
 	*/
-	string ffprobeExecuteCommand = _ffmpegPath + "/ffprobe " +
-								   timeoutParameter
-								   // + "-v quiet -print_format compact=print_section=0:nokey=1:escape=csv -show_entries format=duration "
-								   + "-v quiet -print_format json -show_streams -show_format \"" + mediaSource + "\" " + "> " + detailsPathFileName +
-								   " 2>&1";
+	// + "-v quiet -print_format compact=print_section=0:nokey=1:escape=csv -show_entries format=duration "
+	// 2026-12-22: -v error (e non -v quiet) e stderr su un file separato, cosi' in caso di errore
+	//	possiamo loggare il motivo del fallimento senza sporcare il json
+	string ffprobeExecuteCommand = std::format(
+		"{}/ffprobe {} -v error -print_format json -show_streams -show_format \"{}\" > {} 2> {}",
+		_ffmpegPath, timeoutParameter, mediaSource, detailsPathFileName, stderrPathFileName);
 
 #ifdef __APPLE__
 	ffprobeExecuteCommand.insert(0, string("export DYLD_LIBRARY_PATH=") + getenv("DYLD_LIBRARY_PATH") + "; ");
@@ -161,15 +181,22 @@ tuple<int64_t, long, json> FFMpegWrapper::getMediaInfo(
 		while (!executeDone)
 		{
 			int executeCommandStatus = ProcessUtility::execute(ffprobeExecuteCommand);
+
+			string ffprobeStderr = readAndRemoveFfprobeStderr(stderrPathFileName, ingestionJobKey);
+
 			if (executeCommandStatus != 0)
 			{
-				string errorMessage = string("getMediaInfo: ffmpeg: ffprobe command failed") + ", ingestionJobKey: " + to_string(ingestionJobKey) +
-									  ", executeCommandStatus: " + to_string(executeCommandStatus) +
-									  ", ffprobeExecuteCommand: " + ffprobeExecuteCommand;
+				string errorMessage = std::format("getMediaInfo: ffmpeg: ffprobe command failed"
+					", ingestionJobKey: {}"
+					", executeCommandStatus: {}"
+					", ffprobeExecuteCommand: {}"
+					", ffprobeStderr: {}",
+					ingestionJobKey, executeCommandStatus, ffprobeExecuteCommand, ffprobeStderr);
 				LOG_ERROR(errorMessage);
 
 				// to hide the ffmpeg staff
-				errorMessage = string("getMediaInfo command failed") + ", ingestionJobKey: " + to_string(ingestionJobKey);
+				errorMessage = std::format("getMediaInfo command failed"
+					", ingestionJobKey: {}", ingestionJobKey);
 				throw runtime_error(errorMessage);
 			}
 			executeDone = true;
@@ -190,10 +217,13 @@ tuple<int64_t, long, json> FFMpegWrapper::getMediaInfo(
 		chrono::system_clock::time_point endFfmpegCommand = chrono::system_clock::now();
 
 		// string lastPartOfFfmpegOutputFile = getLastPartOfFile(detailsPathFileName, _charsToBeReadFromFfmpegErrorOutput);
-		string errorMessage = string("getMediaInfo: Executed ffmpeg command failed") + ", ingestionJobKey: " + to_string(ingestionJobKey) +
-							  ", ffprobeExecuteCommand: " + ffprobeExecuteCommand + ", @FFMPEG statistics@ - duration (secs): @" +
-							  to_string(chrono::duration_cast<chrono::seconds>(endFfmpegCommand - startFfmpegCommand).count()) + "@" +
-							  ", e.what(): " + e.what();
+		string errorMessage = std::format("getMediaInfo: Executed ffmpeg command failed"
+			", ingestionJobKey: {}"
+			", ffprobeExecuteCommand: {}"
+			", @FFMPEG statistics@ - duration (secs): @{}@"
+			", e.what(): {}",
+			ingestionJobKey, ffprobeExecuteCommand,
+			chrono::duration_cast<chrono::seconds>(endFfmpegCommand - startFfmpegCommand).count(), e.what());
 		LOG_ERROR(errorMessage);
 
 		LOG_INFO(
@@ -333,7 +363,7 @@ tuple<int64_t, long, json> FFMpegWrapper::getMediaInfo(
 
 		string mediaDetails = buffer.str();
 		// LF and CR create problems to the json parser...
-		while (mediaDetails.size() > 0 && (mediaDetails.back() == 10 || mediaDetails.back() == 13))
+		while (!mediaDetails.empty() && (mediaDetails.back() == 10 || mediaDetails.back() == 13))
 			mediaDetails.pop_back();
 
 		json detailsRoot = JSONUtils::toJson<json>(mediaDetails);
@@ -357,10 +387,8 @@ tuple<int64_t, long, json> FFMpegWrapper::getMediaInfo(
 		bool videoFound = false;
 		bool audioFound = false;
 		string firstVideoCodecName;
-		for (int streamIndex = 0; streamIndex < streamsRoot.size(); streamIndex++)
+		for (auto streamRoot : streamsRoot)
 		{
-			json streamRoot = streamsRoot[streamIndex];
-
 			field = "codec_type";
 			if (!JSONUtils::isPresent(streamRoot, field))
 			{
@@ -428,7 +456,7 @@ tuple<int64_t, long, json> FFMpegWrapper::getMediaInfo(
 				}
 				videoCodecName = JSONUtils::as<string>(streamRoot, field, "");
 
-				if (firstVideoCodecName == "")
+				if (firstVideoCodecName.empty())
 					firstVideoCodecName = videoCodecName;
 
 				field = "profile";
@@ -765,26 +793,6 @@ tuple<int64_t, long, json> FFMpegWrapper::getMediaInfo(
 		);
 		fs::remove_all(detailsPathFileName);
 	}
-	catch (runtime_error &e)
-	{
-		string errorMessage = std::format(
-			"ffmpeg: error processing ffprobe output"
-			", ingestionJobKey: {}"
-			", e.what(): {}",
-			ingestionJobKey, e.what()
-		);
-		LOG_ERROR(errorMessage);
-
-		LOG_INFO(
-			"remove"
-			", ingestionJobKey: {}"
-			", detailsPathFileName: {}",
-			ingestionJobKey, detailsPathFileName
-		);
-		fs::remove_all(detailsPathFileName);
-
-		throw e;
-	}
 	catch (exception &e)
 	{
 		string errorMessage = std::format(
@@ -804,49 +812,9 @@ tuple<int64_t, long, json> FFMpegWrapper::getMediaInfo(
 
 		fs::remove_all(detailsPathFileName);
 
-		throw e;
+		throw;
 	}
-
-	/*
-	if (durationInMilliSeconds == -1)
-	{
-		string errorMessage = __FILEREF__ + "ffmpeg: durationInMilliSeconds was not able to be retrieved from media"
-				+ ", mediaSource: " + mediaSource
-				+ ", durationInMilliSeconds: " + to_string(durationInMilliSeconds);
-		LOG_ERROR(errorMessage);
-
-		throw runtime_error(errorMessage);
-	}
-	else if (width == -1 || height == -1)
-	{
-		string errorMessage = __FILEREF__ + "ffmpeg: width/height were not able to be retrieved from media"
-				+ ", mediaSource: " + mediaSource
-				+ ", width: " + to_string(width)
-				+ ", height: " + to_string(height)
-				;
-		LOG_ERROR(errorMessage);
-
-		throw runtime_error(errorMessage);
-	}
-	 */
-
-	/*
-	info(__FILEREF__ + "FFMpeg::getMediaInfo"
-		+ ", durationInMilliSeconds: " + to_string(durationInMilliSeconds)
-		+ ", bitRate: " + to_string(bitRate)
-		+ ", videoCodecName: " + videoCodecName
-		+ ", videoProfile: " + videoProfile
-		+ ", videoWidth: " + to_string(videoWidth)
-		+ ", videoHeight: " + to_string(videoHeight)
-		+ ", videoAvgFrameRate: " + videoAvgFrameRate
-		+ ", videoBitRate: " + to_string(videoBitRate)
-		+ ", audioCodecName: " + audioCodecName
-		+ ", audioSampleRate: " + to_string(audioSampleRate)
-		+ ", audioChannels: " + to_string(audioChannels)
-		+ ", audioBitRate: " + to_string(audioBitRate)
-	);
-	*/
-
+	
 	return make_tuple(durationInMilliSeconds, bitRate, metadataRoot);
 }
 
@@ -922,6 +890,7 @@ string FFMpegWrapper::getNearestKeyFrameTime(
 	}
 
 	string detailsPathFileName = _ffmpegTempDir + "/" + to_string(ingestionJobKey) + ".json";
+	string stderrPathFileName = _ffmpegTempDir + "/" + to_string(ingestionJobKey) + ".ffprobe.stderr";
 
 	/*
 	 * ffprobe:
@@ -934,9 +903,9 @@ string FFMpegWrapper::getNearestKeyFrameTime(
 		"-show_entries format=duration": Get entries of a field named duration inside a section named format
 		-sexagesimal:
 	*/
-	string ffprobeExecuteCommand = _ffmpegPath + "/ffprobe " + "-v quiet -select_streams v:0 -show_entries packet=pts_time,flags " +
+	string ffprobeExecuteCommand = _ffmpegPath + "/ffprobe " + "-v error -select_streams v:0 -show_entries packet=pts_time,flags " +
 								   "-print_format json -read_intervals \"" + readIntervals + "\" \"" + mediaSource + "\" " + "> " +
-								   detailsPathFileName + " 2>&1";
+								   detailsPathFileName + " 2> " + stderrPathFileName;
 
 #ifdef __APPLE__
 	ffprobeExecuteCommand.insert(0, string("export DYLD_LIBRARY_PATH=") + getenv("DYLD_LIBRARY_PATH") + "; ");
@@ -960,14 +929,18 @@ string FFMpegWrapper::getNearestKeyFrameTime(
 		while (!executeDone)
 		{
 			int executeCommandStatus = ProcessUtility::execute(ffprobeExecuteCommand);
+
+			string ffprobeStderr = readAndRemoveFfprobeStderr(stderrPathFileName, ingestionJobKey);
+
 			if (executeCommandStatus != 0)
 			{
 				string errorMessage = std::format(
 					"getNearestKeyFrameTime: ffmpeg: ffprobe command failed"
 					", ingestionJobKey: {}"
 					", executeCommandStatus: {}"
-					", ffprobeExecuteCommand: {}",
-					ingestionJobKey, executeCommandStatus, ffprobeExecuteCommand
+					", ffprobeExecuteCommand: {}"
+					", ffprobeStderr: {}",
+					ingestionJobKey, executeCommandStatus, ffprobeExecuteCommand, ffprobeStderr
 				);
 				LOG_ERROR(errorMessage);
 
