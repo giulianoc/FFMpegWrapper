@@ -61,6 +61,59 @@ bool isFfprobeIncompleteContentError(const string &ffprobeStderr)
 // ffprobeMaxAttemptsNumber volte, aspettando ffprobeSleepBetweenAttempts tra un tentativo e l'altro
 constexpr int ffprobeMaxAttemptsNumber = 5;
 constexpr chrono::seconds ffprobeSleepBetweenAttempts(3);
+
+// in caso di fallimento di ffprobe su un manifest HLS locale, logga dimensione e contenuto (al massimo maxChars)
+// del manifest e i file presenti nella sua directory, per capire se il manifest e' vuoto/troncato o se mancano i segmenti
+void logLocalHLSManifest(int64_t ingestionJobKey, const string &mediaSource, const streamoff maxChars = 4096)
+{
+	try
+	{
+		const fs::path manifestPath(mediaSource);
+		if (manifestPath.extension() != ".m3u8" || !fs::is_regular_file(manifestPath))
+			return;
+
+		string manifestContent;
+		streamoff manifestSize = 0;
+		if (ifstream manifestFile(manifestPath, ios::binary | ios::ate); manifestFile)
+		{
+			manifestSize = manifestFile.tellg();
+			const streamoff toRead = min<streamoff>(manifestSize, maxChars);
+			manifestFile.seekg(0);
+			manifestContent.resize(toRead);
+			manifestFile.read(manifestContent.data(), toRead);
+		}
+
+		string directoryContent;
+		int directoryFilesNumber = 0;
+		for (const fs::directory_entry &entry : fs::directory_iterator(manifestPath.parent_path()))
+		{
+			directoryFilesNumber++;
+			if (directoryContent.size() < static_cast<size_t>(maxChars))
+				directoryContent += std::format("{} ({} bytes)\n", entry.path().filename().string(), entry.is_regular_file() ? entry.file_size() : 0);
+		}
+
+		LOG_ERROR(
+			"getMediaInfo: ffprobe failed on HLS manifest"
+			", ingestionJobKey: {}"
+			", mediaSource: {}"
+			", manifestSize: {}"
+			", manifestContent (max {} chars):\n{}"
+			"\ndirectoryFilesNumber: {}"
+			", directoryContent:\n{}",
+			ingestionJobKey, mediaSource, manifestSize, maxChars, manifestContent, directoryFilesNumber, directoryContent
+		);
+	}
+	catch (exception &e)
+	{
+		LOG_WARN(
+			"logLocalHLSManifest failed"
+			", ingestionJobKey: {}"
+			", mediaSource: {}"
+			", e.what(): {}",
+			ingestionJobKey, mediaSource, e.what()
+		);
+	}
+}
 } // namespace
 
 tuple<int64_t, long, json> FFMpegWrapper::getMediaInfo(
@@ -236,6 +289,9 @@ tuple<int64_t, long, json> FFMpegWrapper::getMediaInfo(
 					", ffprobeStderr: {}",
 					ingestionJobKey, executeCommandStatus, attemptIndex, ffprobeExecuteCommand, ffprobeStderr);
 				LOG_ERROR(errorMessage);
+
+				if (isMMSAssetPathName)
+					logLocalHLSManifest(ingestionJobKey, mediaSource);
 
 				// to hide the ffmpeg staff
 				errorMessage = std::format("getMediaInfo command failed"
