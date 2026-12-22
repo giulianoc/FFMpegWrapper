@@ -1915,7 +1915,7 @@ void FFMpegEncodingParameters::createManifestFile()
 			1080p.m3u8
 		 */
 		std::string endLine = "\n";
-		std::string masterManifest = std::format("#EXTM3U{}#EXT-X-VERSION:3", endLine, endLine);
+		std::string masterManifest = std::format("#EXTM3U{}#EXT-X-VERSION:3{}", endLine, endLine);
 
 		for (const auto& videoBitRateInfo : _videoBitRatesInfo)
 		{
