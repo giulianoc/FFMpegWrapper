@@ -49,19 +49,6 @@ string readAndRemoveFfprobeStderr(const string &stderrPathFileName, int64_t inge
 	return ffprobeStderr;
 }
 
-// true se lo stderr di ffprobe indica un contenuto (probabilmente) non ancora completamente visibile (es. ritardo NFS)
-bool isFfprobeIncompleteContentError(const string &ffprobeStderr)
-{
-	return ffprobeStderr.find("End of file") != string::npos || ffprobeStderr.find("Empty playlist") != string::npos ||
-		   ffprobeStderr.find("Empty segment") != string::npos || ffprobeStderr.find("moov atom not found") != string::npos ||
-		   ffprobeStderr.find("Invalid data found when processing input") != string::npos;
-}
-
-// in caso di contenuto non ancora completo (ritardo NFS) ritentiamo ffprobe al massimo
-// ffprobeMaxAttemptsNumber volte, aspettando ffprobeSleepBetweenAttempts tra un tentativo e l'altro
-constexpr int ffprobeMaxAttemptsNumber = 5;
-constexpr chrono::seconds ffprobeSleepBetweenAttempts(3);
-
 // in caso di fallimento di ffprobe su un manifest HLS locale, logga dimensione e contenuto (al massimo maxChars)
 // del manifest e i file presenti nella sua directory, per capire se il manifest e' vuoto/troncato o se mancano i segmenti
 void logLocalHLSManifest(int64_t ingestionJobKey, const string &mediaSource, const streamoff maxChars = 4096)
@@ -245,49 +232,22 @@ tuple<int64_t, long, json> FFMpegWrapper::getMediaInfo(
 		// The check/retries below was done to manage the scenario where the file was created
 		// by another MMSEngine and it is not found just because of nfs delay.
 		// Really, looking the log, we saw the file is just missing and it is not an nfs delay
-		// 2026-12-22: in caso di asset MMS, ffprobe puo' fallire perche' il contenuto del file non e' ancora
-		//	completamente visibile (ritardo NFS). Es.: m3u8 di un virtualVOD letto solo parzialmente -> ffprobe
-		//	ritorna "Empty playlist" / "End of file". In questi casi ritentiamo per un tempo limitato
-		//	(al massimo ffprobeMaxAttemptsNumber tentativi e comunque entro _waitingNFSSync_maxMillisecondsToWait)
-		const chrono::system_clock::time_point retryDeadline =
-			chrono::system_clock::now() + chrono::milliseconds(_waitingNFSSync_maxMillisecondsToWait);
 		int attemptIndex = 0;
 		bool executeDone = false;
 		while (!executeDone)
 		{
-			attemptIndex++;
-
 			int executeCommandStatus = ProcessUtility::execute(ffprobeExecuteCommand);
 
 			string ffprobeStderr = readAndRemoveFfprobeStderr(stderrPathFileName, ingestionJobKey);
 
 			if (executeCommandStatus != 0)
 			{
-				if (isMMSAssetPathName && isFfprobeIncompleteContentError(ffprobeStderr) && attemptIndex < ffprobeMaxAttemptsNumber &&
-					chrono::system_clock::now() + ffprobeSleepBetweenAttempts < retryDeadline)
-				{
-					LOG_WARN(
-						"getMediaInfo: ffprobe command failed, probably because of nfs delay, retrying"
-						", ingestionJobKey: {}"
-						", executeCommandStatus: {}"
-						", attemptIndex: {}/{}"
-						", sleepBetweenAttempts (secs): {}"
-						", ffprobeExecuteCommand: {}"
-						", ffprobeStderr: {}",
-						ingestionJobKey, executeCommandStatus, attemptIndex, ffprobeMaxAttemptsNumber, ffprobeSleepBetweenAttempts.count(),
-						ffprobeExecuteCommand, ffprobeStderr
-					);
-					this_thread::sleep_for(ffprobeSleepBetweenAttempts);
-					continue;
-				}
-
 				string errorMessage = std::format("getMediaInfo: ffmpeg: ffprobe command failed"
 					", ingestionJobKey: {}"
 					", executeCommandStatus: {}"
-					", attemptIndex: {}"
 					", ffprobeExecuteCommand: {}"
 					", ffprobeStderr: {}",
-					ingestionJobKey, executeCommandStatus, attemptIndex, ffprobeExecuteCommand, ffprobeStderr);
+					ingestionJobKey, executeCommandStatus, ffprobeExecuteCommand, ffprobeStderr);
 				LOG_ERROR(errorMessage);
 
 				if (isMMSAssetPathName)
@@ -1023,48 +983,23 @@ string FFMpegWrapper::getNearestKeyFrameTime(
 		// The check/retries below was done to manage the scenario where the file was created
 		// by another MMSEngine and it is not found just because of nfs delay.
 		// Really, looking the log, we saw the file is just missing and it is not an nfs delay
-		// 2026-12-22: come in getMediaInfo, se il contenuto del file non e' ancora completamente visibile
-		//	(ritardo NFS) ritentiamo per un tempo limitato
-		const chrono::system_clock::time_point retryDeadline =
-			chrono::system_clock::now() + chrono::milliseconds(_waitingNFSSync_maxMillisecondsToWait);
 		int attemptIndex = 0;
 		bool executeDone = false;
 		while (!executeDone)
 		{
-			attemptIndex++;
-
 			int executeCommandStatus = ProcessUtility::execute(ffprobeExecuteCommand);
 
 			string ffprobeStderr = readAndRemoveFfprobeStderr(stderrPathFileName, ingestionJobKey);
 
 			if (executeCommandStatus != 0)
 			{
-				if (isFfprobeIncompleteContentError(ffprobeStderr) && attemptIndex < ffprobeMaxAttemptsNumber &&
-					chrono::system_clock::now() + ffprobeSleepBetweenAttempts < retryDeadline)
-				{
-					LOG_WARN(
-						"getNearestKeyFrameTime: ffprobe command failed, probably because of nfs delay, retrying"
-						", ingestionJobKey: {}"
-						", executeCommandStatus: {}"
-						", attemptIndex: {}/{}"
-						", sleepBetweenAttempts (secs): {}"
-						", ffprobeExecuteCommand: {}"
-						", ffprobeStderr: {}",
-						ingestionJobKey, executeCommandStatus, attemptIndex, ffprobeMaxAttemptsNumber, ffprobeSleepBetweenAttempts.count(),
-						ffprobeExecuteCommand, ffprobeStderr
-					);
-					this_thread::sleep_for(ffprobeSleepBetweenAttempts);
-					continue;
-				}
-
 				string errorMessage = std::format(
 					"getNearestKeyFrameTime: ffmpeg: ffprobe command failed"
 					", ingestionJobKey: {}"
 					", executeCommandStatus: {}"
-					", attemptIndex: {}"
 					", ffprobeExecuteCommand: {}"
 					", ffprobeStderr: {}",
-					ingestionJobKey, executeCommandStatus, attemptIndex, ffprobeExecuteCommand, ffprobeStderr
+					ingestionJobKey, executeCommandStatus, ffprobeExecuteCommand, ffprobeStderr
 				);
 				LOG_ERROR(errorMessage);
 

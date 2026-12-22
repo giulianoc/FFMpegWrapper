@@ -239,7 +239,7 @@ void FFMpegWrapper::concat(int64_t ingestionJobKey, bool isVideo, vector<string>
 		// string lastPartOfFfmpegOutputFile = getLastPartOfFile(_outputFfmpegPathFileName, _charsToBeReadFromFfmpegErrorOutput);
 		// 2020-07-20: log of ffmpegExecuteCommand commented because already added into the catched exception
 		string errorMessage = std::format("ffmpeg: ffmpeg command failed"
-			", exception: ", e.what());
+			", exception: {}", e.what());
 		LOG_ERROR(errorMessage);
 
 		LOG_INFO(
@@ -718,7 +718,7 @@ void FFMpegWrapper::cutWithoutEncoding(
 		string errorMessage = std::format("ffmpeg: ffmpeg command failed"
 			", ingestionJobKey: {}"
 			", ffmpegExecuteCommand: {}"
-			", exception: ", ingestionJobKey, ffmpegExecuteCommand, e.what());
+			", exception: {}", ingestionJobKey, ffmpegExecuteCommand, e.what());
 		LOG_ERROR(errorMessage);
 
 		/*
